@@ -213,7 +213,14 @@ int _glfwSdlMouseButtonToGLFW(Uint8 b)
 
 Uint8 _glfwGLFWMouseButtonToSDL(int button)
 {
-    if (button < 0 || button > GLFW_MOUSE_BUTTON_LAST)
-        return 0;
-    return (Uint8)(button + 1);
+    switch (button)
+    {
+        case GLFW_MOUSE_BUTTON_LEFT:   return SDL_BUTTON_LEFT;
+        case GLFW_MOUSE_BUTTON_RIGHT:  return SDL_BUTTON_RIGHT;
+        case GLFW_MOUSE_BUTTON_MIDDLE: return SDL_BUTTON_MIDDLE;
+        default:
+            if (button >= GLFW_MOUSE_BUTTON_4 && button <= GLFW_MOUSE_BUTTON_LAST)
+                return (Uint8)(button + 1);
+            return 0;
+    }
 }
