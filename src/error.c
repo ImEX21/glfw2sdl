@@ -40,11 +40,10 @@ void _glfwInputError(int error, const char *format, ...)
 GLFWAPI int glfwGetError(const char **description)
 {
     if (description)
-        *description = tlsErrorMsg;
+        *description = (tlsErrorCode == GLFW_NO_ERROR) ? NULL : tlsErrorMsg;
 
     const int error = tlsErrorCode;
     tlsErrorCode = GLFW_NO_ERROR;
-    tlsErrorMsg[0] = '\0';
     return error;
 }
 
