@@ -6,9 +6,31 @@
 
 #include "internal.h"
 
+static bool saveHint(const char *name, char *buffer, size_t size)
+{
+    const char *value = SDL_GetHint(name);
+    if (!value)
+    {
+        buffer[0] = '\0';
+        return false;
+    }
+    SDL_strlcpy(buffer, value, size);
+    return true;
+}
+
+static void restoreHint(const char *name, bool hadValue, const char *value)
+{
+    if (hadValue)
+        SDL_SetHint(name, value);
+    else
+        SDL_ResetHint(name);
+}
+
 /* ------------------------------------------------------------------ */
 /* Window hint template                                                */
 /* ------------------------------------------------------------------ */
+
+void _glfwFreeHintStrings(void);
 
 /*
  * GLFW keeps a set of creation hints that are copied into each new
@@ -28,6 +50,14 @@ static void setHintString(char **slot, const char *value)
 
 #define HINT_BOOL(hintmac, field) \
     case hintmac: _hints.field = value ? GLFW_TRUE : GLFW_FALSE; return;
+
+void _glfwFreeHintStrings(void)
+{
+    setHintString(&_hintStringFrameName, NULL);
+    setHintString(&_hintStringX11Class, NULL);
+    setHintString(&_hintStringX11Instance, NULL);
+    setHintString(&_hintStringWaylandAppId, NULL);
+}
 
 GLFWAPI void glfwDefaultWindowHints(void)
 {
@@ -60,6 +90,11 @@ GLFWAPI void glfwDefaultWindowHints(void)
     _hints.depthBits            = 24;
     _hints.stencilBits          = 8;
     _hints.refreshRate          = GLFW_DONT_CARE;
+    _hints.positionX            = (int)GLFW_ANY_POSITION;
+    _hints.positionY            = (int)GLFW_ANY_POSITION;
+    _hints.scaleFramebuffer     = GLFW_TRUE;
+    _hints.cocoaRetinaFramebuffer = GLFW_TRUE;
+    _hints.cocoaGraphicsSwitching = GLFW_FALSE;
 
     setHintString(&_hintStringFrameName, NULL);
     setHintString(&_hintStringX11Class, NULL);
@@ -90,6 +125,16 @@ GLFWAPI void glfwWindowHint(int hint, int value)
         HINT_BOOL(GLFW_SCALE_TO_MONITOR,     scaleToMonitor)
         HINT_BOOL(GLFW_MOUSE_PASSTHROUGH,    mousePassthrough)
         HINT_BOOL(GLFW_SOFT_FULLSCREEN,      softFullscreen)
+        HINT_BOOL(GLFW_SCALE_FRAMEBUFFER,    scaleFramebuffer)
+        HINT_BOOL(GLFW_COCOA_RETINA_FRAMEBUFFER, cocoaRetinaFramebuffer)
+        HINT_BOOL(GLFW_COCOA_GRAPHICS_SWITCHING, cocoaGraphicsSwitching)
+
+        case GLFW_POSITION_X:
+            _hints.positionX = value;
+            return;
+        case GLFW_POSITION_Y:
+            _hints.positionY = value;
+            return;
 
         case GLFW_CLIENT_API:
             if (value != GLFW_OPENGL_API && value != GLFW_OPENGL_ES_API &&
@@ -239,7 +284,8 @@ GLFWAPI void glfwWindowHint(int hint, int value)
         case GLFW_AUX_BUFFERS:                   _hints.auxBuffers = value; return;
 
         case GLFW_WIN32_KEYBOARD_MENU:
-            /* Windows-only hint; accepted and ignored (POSIX backend). */
+        case GLFW_WIN32_SHOWDEFAULT:
+            /* Windows-only hints; accepted and ignored (POSIX backend). */
             return;
 
         default:
@@ -269,9 +315,6 @@ GLFWAPI void glfwWindowHintString(int hint, const char *value)
         case GLFW_WAYLAND_APP_ID:
             setHintString(&_hintStringWaylandAppId, value);
             return;
-        case GLFW_ANGLE_PLATFORM_TYPE:
-        case GLFW_WIN32_KEYBOARD_MENU:
-            return; /* accepted and ignored */
         default:
             _glfwInputError(GLFW_INVALID_ENUM,
                             "Unknown window string hint 0x%08X", hint);
@@ -398,12 +441,74 @@ void _glfwApplyContextAttributes(_GLFWwindow *window)
 /* Window creation / destruction                                       */
 /* ------------------------------------------------------------------ */
 
+static void queryContextAttributes(_GLFWwindow *window)
+{
+    int value = 0;
+
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &value))
+        window->contextVersionMajor = value;
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &value))
+        window->contextVersionMinor = value;
+
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_FLAGS, &value))
+    {
+        window->openGLForwardCompat =
+            (value & SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG) ? GLFW_TRUE : GLFW_FALSE;
+        window->openGLDebugContext =
+            (value & SDL_GL_CONTEXT_DEBUG_FLAG) ? GLFW_TRUE : GLFW_FALSE;
+    }
+
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &value))
+    {
+        if (value & SDL_GL_CONTEXT_PROFILE_CORE)
+            window->openGLProfile = GLFW_OPENGL_CORE_PROFILE;
+        else if (value & SDL_GL_CONTEXT_PROFILE_COMPATIBILITY)
+            window->openGLProfile = GLFW_OPENGL_COMPAT_PROFILE;
+        else
+            window->openGLProfile = GLFW_OPENGL_ANY_PROFILE;
+    }
+
+    if (window->contextRobustness != GLFW_NO_ROBUSTNESS &&
+        SDL_GL_GetAttribute(SDL_GL_CONTEXT_RESET_NOTIFICATION, &value))
+    {
+        window->contextRobustness =
+            (value == SDL_GL_CONTEXT_RESET_LOSE_CONTEXT)
+                ? GLFW_LOSE_CONTEXT_ON_RESET
+                : GLFW_NO_RESET_NOTIFICATION;
+    }
+
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_RELEASE_BEHAVIOR, &value))
+    {
+        window->contextReleaseBehavior =
+            (value == SDL_GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH)
+                ? GLFW_RELEASE_BEHAVIOR_FLUSH
+                : GLFW_RELEASE_BEHAVIOR_NONE;
+    }
+
+    if (SDL_GL_GetAttribute(SDL_GL_CONTEXT_NO_ERROR, &value))
+        window->contextNoError = value ? GLFW_TRUE : GLFW_FALSE;
+
+    if (SDL_GL_GetAttribute(SDL_GL_DOUBLEBUFFER, &value))
+        window->doublebuffer = value ? GLFW_TRUE : GLFW_FALSE;
+    if (SDL_GL_GetAttribute(SDL_GL_STEREO, &value))
+        window->stereo = value ? GLFW_TRUE : GLFW_FALSE;
+    if (SDL_GL_GetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, &value))
+        window->srgbCapable = value > 0 ? GLFW_TRUE : GLFW_FALSE;
+    if (SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &value))
+        window->samples = value;
+}
+
 GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
                                      GLFWmonitor *monitor, GLFWwindow *share)
 {
     _GLFWmonitor *sdlMonitor = (_GLFWmonitor *)monitor;
     _GLFWwindow *shareWindow = (_GLFWwindow *)share;
     Uint32 flags = 0;
+    char previousActivate[16] = "";
+    bool hadPreviousActivate = false;
+    char previousEgl[16] = "";
+    bool hadPreviousEgl = false;
+    bool eglHintSet = false;
 
     if (!_glfw.initialized)
     {
@@ -424,17 +529,41 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
         return NULL;
     }
 
-    if (shareWindow && shareWindow->clientAPI == GLFW_NO_API)
+    if (shareWindow)
     {
-        _glfwInputError(GLFW_NO_WINDOW_CONTEXT,
-                        "Context-sharing with a window with no client API is invalid");
-        return NULL;
+        bool shareValid = false;
+        for (_GLFWwindow *w = _glfw.windowList; w; w = w->next)
+        {
+            if (w == shareWindow)
+            {
+                shareValid = true;
+                break;
+            }
+        }
+        if (!shareValid)
+        {
+            _glfwInputError(GLFW_INVALID_VALUE, "Invalid share window handle");
+            return NULL;
+        }
+        if (shareWindow->clientAPI == GLFW_NO_API)
+        {
+            _glfwInputError(GLFW_NO_WINDOW_CONTEXT,
+                            "Context-sharing with a window with no client API is invalid");
+            return NULL;
+        }
     }
 
     if (shareWindow && _hints.clientAPI == GLFW_NO_API)
     {
         _glfwInputError(GLFW_INVALID_VALUE,
                         "Cannot share a context with a window with no client API");
+        return NULL;
+    }
+
+    if (shareWindow && shareWindow->clientAPI != _hints.clientAPI)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE,
+                        "Context sharing requires matching client APIs");
         return NULL;
     }
 
@@ -474,10 +603,9 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
     else
         flags |= SDL_WINDOW_VULKAN;   /* allows glfwCreateWindowSurface later */
 
-    if (!window->visible)
-        flags |= SDL_WINDOW_HIDDEN;
-    else if (!window->focused)
-        flags |= SDL_WINDOW_NOT_FOCUSABLE;
+    /* Always create hidden and show explicitly after setup so that initial
+     * position/focus hints can be applied without flashing. */
+    flags |= SDL_WINDOW_HIDDEN;
     if (!window->decorated)
         flags |= SDL_WINDOW_BORDERLESS;
     if (window->resizable)
@@ -486,8 +614,12 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
         flags |= SDL_WINDOW_ALWAYS_ON_TOP;
     if (window->maximized)
         flags |= SDL_WINDOW_MAXIMIZED;
-    if (window->scaleToMonitor)
+    if (window->scaleFramebuffer)
         flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if defined(__APPLE__)
+    if (!window->cocoaRetinaFramebuffer)
+        flags &= ~SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
     if (window->transparentFramebuffer)
         flags |= SDL_WINDOW_TRANSPARENT;
     /* GLFW_MOUSE_PASSTHROUGH has no SDL3 equivalent; it is stored in
@@ -496,7 +628,12 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
 
     /* ----- configure the EGL-vs-native context backend ----- */
     if (window->contextCreationAPI == GLFW_EGL_CONTEXT_API)
+    {
+        hadPreviousEgl = saveHint(SDL_HINT_VIDEO_FORCE_EGL,
+                                  previousEgl, sizeof(previousEgl));
         SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");
+        eglHintSet = true;
+    }
     else if (window->contextCreationAPI == GLFW_OSMESA_CONTEXT_API)
     {
         _glfwInputError(GLFW_API_UNAVAILABLE,
@@ -510,10 +647,16 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
         _glfwApplyContextAttributes(window);
 
     /* ----- create the SDL window ----- */
-    if (sdlMonitor)
-        window->sdlWindow = SDL_CreateWindow(title, 1, 1, SDL_WINDOW_HIDDEN);
-    else
-        window->sdlWindow = SDL_CreateWindow(title, width, height, flags);
+    const char *safeTitle = title ? title : "";
+    if (_hintStringWaylandAppId)
+        SDL_SetHint(SDL_HINT_APP_ID, _hintStringWaylandAppId);
+    if (_hintStringX11Class)
+        SDL_SetHint(SDL_HINT_APP_NAME, _hintStringX11Class);
+    else if (_hintStringX11Instance)
+        SDL_SetHint(SDL_HINT_APP_NAME, _hintStringX11Instance);
+
+    window->sdlVulkan = (flags & SDL_WINDOW_VULKAN) != 0;
+    window->sdlWindow = SDL_CreateWindow(safeTitle, width, height, flags);
 
     if (!window->sdlWindow && window->clientAPI == GLFW_NO_API)
     {
@@ -522,24 +665,32 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
          * the flag so such windows work on every driver (Vulkan surfaces are
          * only requested later via glfwCreateWindowSurface, which needs a
          * Vulkan-capable driver anyway). */
-        window->sdlWindow = SDL_CreateWindow(title, width, height,
+        window->sdlWindow = SDL_CreateWindow(safeTitle, width, height,
                                              flags & ~SDL_WINDOW_VULKAN);
+        window->sdlVulkan = false;
     }
 
     if (!window->sdlWindow)
     {
+        if (eglHintSet)
+            restoreHint(SDL_HINT_VIDEO_FORCE_EGL, hadPreviousEgl, previousEgl);
         _glfwInputError(GLFW_PLATFORM_ERROR,
                         "SDL_CreateWindow failed: %s", SDL_GetError());
         free(window);
         return NULL;
     }
 
-    if (sdlMonitor)
+    if (!sdlMonitor &&
+        (window->positionX != (int)GLFW_ANY_POSITION ||
+         window->positionY != (int)GLFW_ANY_POSITION))
     {
-        /* Set the requested size and go fullscreen on the target monitor. */
-        glfwSetWindowMonitor((GLFWwindow *)window, monitor, 0, 0,
-                             width, height, window->refreshRate);
-        SDL_ShowWindow(window->sdlWindow);
+        int px = 0, py = 0;
+        SDL_GetWindowPosition(window->sdlWindow, &px, &py);
+        if (window->positionX != (int)GLFW_ANY_POSITION)
+            px = window->positionX;
+        if (window->positionY != (int)GLFW_ANY_POSITION)
+            py = window->positionY;
+        SDL_SetWindowPosition(window->sdlWindow, px, py);
     }
 
     /* ----- create the GL context ----- */
@@ -547,27 +698,63 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
     {
         if (!_glfwCreateContext(window, shareWindow))
         {
+            if (eglHintSet)
+                restoreHint(SDL_HINT_VIDEO_FORCE_EGL, hadPreviousEgl, previousEgl);
             SDL_DestroyWindow(window->sdlWindow);
             free(window);
             return NULL;
         }
+        queryContextAttributes(window);
+        SDL_GL_ResetAttributes();
     }
 
-    /* Restore attribute defaults so later windows start clean. */
-    SDL_GL_ResetAttributes();
+    if (eglHintSet)
+        restoreHint(SDL_HINT_VIDEO_FORCE_EGL, hadPreviousEgl, previousEgl);
 
     /* ----- finish setup ----- */
     window->cursorMode = GLFW_CURSOR_NORMAL;
     window->virtualX = window->virtualY = 0.0;
+    SDL_strlcpy(window->title, safeTitle, sizeof(window->title));
 
     /* GLFW always delivers Unicode character input through the character
      * callback, while SDL only emits SDL_EVENT_TEXT_INPUT once text input
      * has been started for the window.  Enable it by default; GLFW_IME
      * (the IME toggle) can turn it off again explicitly. */
     window->imeEnabled = true;
-    SDL_StartTextInput(window->sdlWindow);
 
-    SDL_strlcpy(window->title, title ? title : "", sizeof(window->title));
+    if (sdlMonitor)
+    {
+        /* Preserve the requested windowed geometry for leaving fullscreen,
+         * then enter fullscreen after the context exists. */
+        window->prevX = 0;
+        window->prevY = 0;
+        window->prevW = width;
+        window->prevH = height;
+        window->fullscreen = true;
+        glfwSetWindowMonitor((GLFWwindow *)window, monitor, 0, 0,
+                             width, height, window->refreshRate);
+    }
+
+    /* Register before showing so callbacks/events can find the window. */
+    window->next = _glfw.windowList;
+    _glfw.windowList = window;
+
+    if (sdlMonitor || window->visible)
+    {
+        if (!window->focused)
+        {
+            hadPreviousActivate = saveHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN,
+                                           previousActivate,
+                                           sizeof(previousActivate));
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+        }
+        SDL_ShowWindow(window->sdlWindow);
+        if (!window->focused)
+            restoreHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN,
+                        hadPreviousActivate, previousActivate);
+    }
+
+    SDL_StartTextInput(window->sdlWindow);
 
     if (window->centerCursor && monitor == NULL)
     {
@@ -578,15 +765,12 @@ GLFWAPI GLFWwindow *glfwCreateWindow(int width, int height, const char *title,
         window->virtualY = cy / 2.0;
     }
 
-    /* Save initial geometry for fullscreen restore. */
-    SDL_GetWindowPosition(window->sdlWindow, &window->prevX, &window->prevY);
-    SDL_GetWindowSize(window->sdlWindow, &window->prevW, &window->prevH);
-
-    SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &window->samples);
-
-    /* Register */
-    window->next = _glfw.windowList;
-    _glfw.windowList = window;
+    if (!sdlMonitor)
+    {
+        /* Save initial geometry for fullscreen restore. */
+        SDL_GetWindowPosition(window->sdlWindow, &window->prevX, &window->prevY);
+        SDL_GetWindowSize(window->sdlWindow, &window->prevW, &window->prevH);
+    }
 
     return (GLFWwindow *)window;
 }
@@ -595,6 +779,8 @@ void _glfwDestroyWindow(_GLFWwindow *window)
 {
     if (!window)
         return;
+
+    _glfwClearPreeditCandidates(window);
 
     if (window->context)
     {
@@ -685,8 +871,9 @@ GLFWAPI void glfwSetWindowTitle(GLFWwindow *handle, const char *title)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
-    SDL_SetWindowTitle(window->sdlWindow, title);
-    SDL_strlcpy(window->title, title ? title : "", sizeof(window->title));
+    const char *safeTitle = title ? title : "";
+    SDL_SetWindowTitle(window->sdlWindow, safeTitle);
+    SDL_strlcpy(window->title, safeTitle, sizeof(window->title));
 }
 
 GLFWAPI const char *glfwGetWindowTitle(GLFWwindow *handle)
@@ -722,8 +909,14 @@ GLFWAPI void glfwSetWindowIcon(GLFWwindow *handle, int count, const GLFWimage *i
     }
     if (!images || count <= 0)
     {
-        /* Reset to default icon. */
-        SDL_SetWindowIcon(window->sdlWindow, NULL);
+        /* Reset to a transparent icon; SDL3 requires a non-NULL surface. */
+        SDL_Surface *blank = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_RGBA8888);
+        if (blank)
+        {
+            SDL_FillSurfaceRect(blank, NULL, 0);
+            SDL_SetWindowIcon(window->sdlWindow, blank);
+            SDL_DestroySurface(blank);
+        }
         return;
     }
 
@@ -756,7 +949,10 @@ GLFWAPI void glfwGetWindowPos(GLFWwindow *handle, int *xpos, int *ypos)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
-    SDL_GetWindowPosition(window->sdlWindow, xpos, ypos);
+    int px = 0, py = 0;
+    SDL_GetWindowPosition(window->sdlWindow, &px, &py);
+    if (xpos) *xpos = px;
+    if (ypos) *ypos = py;
 }
 
 GLFWAPI void glfwSetWindowPos(GLFWwindow *handle, int xpos, int ypos)
@@ -780,7 +976,10 @@ GLFWAPI void glfwGetWindowSize(GLFWwindow *handle, int *width, int *height)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
-    SDL_GetWindowSize(window->sdlWindow, width, height);
+    int w = 0, h = 0;
+    SDL_GetWindowSize(window->sdlWindow, &w, &h);
+    if (width) *width = w;
+    if (height) *height = h;
 }
 
 GLFWAPI void glfwSetWindowSize(GLFWwindow *handle, int width, int height)
@@ -789,6 +988,12 @@ GLFWAPI void glfwSetWindowSize(GLFWwindow *handle, int width, int height)
     if (!_glfw.initialized)
     {
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return;
+    }
+    if (width <= 0 || height <= 0)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE,
+                        "Invalid window size %ix%i", width, height);
         return;
     }
     if (window->fullscreen)
@@ -811,6 +1016,15 @@ GLFWAPI void glfwSetWindowSizeLimits(GLFWwindow *handle,
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
+    if ((minwidth != GLFW_DONT_CARE && minwidth < 0) ||
+        (minheight != GLFW_DONT_CARE && minheight < 0) ||
+        (maxwidth != GLFW_DONT_CARE && maxwidth < 0) ||
+        (maxheight != GLFW_DONT_CARE && maxheight < 0))
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Invalid window size limits");
+        return;
+    }
+
     SDL_SetWindowMinimumSize(window->sdlWindow,
                              minwidth  == GLFW_DONT_CARE ? 0 : minwidth,
                              minheight == GLFW_DONT_CARE ? 0 : minheight);
@@ -832,6 +1046,12 @@ GLFWAPI void glfwSetWindowAspectRatio(GLFWwindow *handle, int numer, int denom)
         SDL_SetWindowAspectRatio(window->sdlWindow, 0, 0);
         return;
     }
+    if (numer <= 0 || denom <= 0)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE,
+                        "Invalid aspect ratio %i:%i", numer, denom);
+        return;
+    }
     SDL_SetWindowAspectRatio(window->sdlWindow, numer, denom);
 }
 
@@ -845,19 +1065,29 @@ GLFWAPI void glfwGetFramebufferSize(GLFWwindow *handle, int *width, int *height)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
-    SDL_GetWindowSizeInPixels(window->sdlWindow, width, height);
+    int w = 0, h = 0;
+    if (window->scaleFramebuffer)
+        SDL_GetWindowSizeInPixels(window->sdlWindow, &w, &h);
+    else
+        SDL_GetWindowSize(window->sdlWindow, &w, &h);
+    if (width) *width = w;
+    if (height) *height = h;
 }
 
 GLFWAPI void glfwGetWindowFrameSize(GLFWwindow *handle,
                                     int *left, int *top, int *right, int *bottom)
 {
     _GLFWwindow *window = (_GLFWwindow *)handle;
-    int l = 0, t = 0, r = 0, b = 0;
+    if (left) *left = 0;
+    if (top) *top = 0;
+    if (right) *right = 0;
+    if (bottom) *bottom = 0;
     if (!_glfw.initialized)
     {
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
+    int l = 0, t = 0, r = 0, b = 0;
     if (SDL_GetWindowBordersSize(window->sdlWindow, &t, &l, &b, &r))
     {
         if (left)   *left   = l;
@@ -917,10 +1147,19 @@ GLFWAPI void glfwSetWindowMonitor(GLFWwindow *handle, GLFWmonitor *monitor,
         return;
     }
 
-    if (width == 0 || height == 0)
+    if (width == 0 || height == 0 ||
+        (width != GLFW_DONT_CARE && width < 0) ||
+        (height != GLFW_DONT_CARE && height < 0))
     {
-        /* GLFW treats a zero size as invalid. */
+        /* GLFW treats a zero or invalid size as invalid. */
         _glfwInputError(GLFW_INVALID_VALUE, "Invalid window size");
+        return;
+    }
+
+    if (refreshRate != GLFW_DONT_CARE && refreshRate < 0)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE,
+                        "Invalid refresh rate %i", refreshRate);
         return;
     }
 
@@ -1071,7 +1310,18 @@ GLFWAPI void glfwShowWindow(GLFWwindow *handle)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
+
+    char previous[16] = "";
+    bool hadPrevious = false;
+    if (!window->focusOnShow)
+    {
+        hadPrevious = saveHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN,
+                               previous, sizeof(previous));
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    }
     SDL_ShowWindow(window->sdlWindow);
+    if (!window->focusOnShow)
+        restoreHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, hadPrevious, previous);
 }
 
 GLFWAPI void glfwHideWindow(GLFWwindow *handle)
@@ -1154,6 +1404,12 @@ GLFWAPI int glfwGetWindowAttrib(GLFWwindow *handle, int attrib)
             return window->scaleToMonitor ? GLFW_TRUE : GLFW_FALSE;
         case GLFW_SOFT_FULLSCREEN:
             return window->softFullscreen ? GLFW_TRUE : GLFW_FALSE;
+        case GLFW_SCALE_FRAMEBUFFER:
+            return window->scaleFramebuffer ? GLFW_TRUE : GLFW_FALSE;
+        case GLFW_COCOA_RETINA_FRAMEBUFFER:
+            return window->cocoaRetinaFramebuffer ? GLFW_TRUE : GLFW_FALSE;
+        case GLFW_COCOA_GRAPHICS_SWITCHING:
+            return window->cocoaGraphicsSwitching ? GLFW_TRUE : GLFW_FALSE;
 
         case GLFW_CLIENT_API:
             return window->clientAPI;
@@ -1209,7 +1465,6 @@ GLFWAPI void glfwSetWindowAttrib(GLFWwindow *handle, int attrib, int value)
             return;
         case GLFW_DECORATED:
             SDL_SetWindowBordered(window->sdlWindow, value ? true : false);
-            if (_hints.decorated != value) _hints.decorated = value;
             return;
         case GLFW_FLOATING:
             SDL_SetWindowAlwaysOnTop(window->sdlWindow, value ? true : false);

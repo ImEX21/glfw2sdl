@@ -88,6 +88,10 @@ typedef struct _GLFWwindow
     int resizable, visible, decorated, focused, floating;
     int autoIconify, focusOnShow, scaleToMonitor, mousePassthrough;
     int centerCursor;
+    int positionX, positionY;
+    int scaleFramebuffer;
+    int cocoaRetinaFramebuffer, cocoaGraphicsSwitching;
+    bool sdlVulkan;
 
     /* Pre-fullscreen geometry (restored by glfwSetWindowMonitor(NULL)) */
     int prevX, prevY, prevW, prevH;
