@@ -90,6 +90,45 @@ static void nativeUnavailable(void)
                     "the SDL-backed GLFW shim");
 }
 
+/* SDL3 exposes native window/display handles as window/display properties.
+ * Return the first live window's property set for window-less getters. */
+static SDL_PropertiesID firstWindowProperties(void)
+{
+    for (_GLFWwindow *w = _glfw.windowList; w; w = w->next)
+    {
+        if (w->sdlWindow)
+        {
+            const SDL_PropertiesID props = SDL_GetWindowProperties(w->sdlWindow);
+            if (props)
+                return props;
+        }
+    }
+    return 0;
+}
+
+static void *windowPointerProperty(GLFWwindow *handle, const char *name)
+{
+    if (!_glfw.initialized)
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return NULL;
+    }
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    if (!window || !window->sdlWindow)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Invalid window handle");
+        return NULL;
+    }
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window->sdlWindow);
+    void *value = props ? SDL_GetPointerProperty(props, name, NULL) : NULL;
+    if (!value)
+    {
+        nativeUnavailable();
+        return NULL;
+    }
+    return value;
+}
+
 #define NATIVE_ENTER()               \
     do {                             \
         if (!_glfw.initialized)      \
@@ -151,8 +190,8 @@ GLFWAPI const char *glfwGetWin32Monitor(GLFWmonitor *monitor)
 
 GLFWAPI HWND glfwGetWin32Window(GLFWwindow *window)
 {
-    _GLFW_UNUSED(window);
-    NATIVE_ENTER();
+    return (HWND)windowPointerProperty(window,
+                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER);
 }
 
 /* ------------------------------------------------------------------ */
@@ -177,8 +216,8 @@ GLFWAPI CGDirectDisplayID glfwGetCocoaMonitor(GLFWmonitor *monitor)
 
 GLFWAPI id glfwGetCocoaWindow(GLFWwindow *window)
 {
-    _GLFW_UNUSED(window);
-    NATIVE_ENTER();
+    return (id)windowPointerProperty(window,
+                                     SDL_PROP_WINDOW_COCOA_WINDOW_POINTER);
 }
 
 GLFWAPI id glfwGetCocoaView(GLFWwindow *window)
@@ -203,7 +242,21 @@ GLFWAPI id glfwGetNSGLContext(GLFWwindow *window)
 
 GLFWAPI Display *glfwGetX11Display(void)
 {
-    NATIVE_ENTER();
+    if (!_glfw.initialized)
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return NULL;
+    }
+    const SDL_PropertiesID props = firstWindowProperties();
+    void *display = props
+        ? SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL)
+        : NULL;
+    if (!display)
+    {
+        nativeUnavailable();
+        return NULL;
+    }
+    return (Display *)display;
 }
 
 GLFWAPI RRCrtc glfwGetX11Adapter(GLFWmonitor *monitor)
@@ -220,8 +273,27 @@ GLFWAPI RROutput glfwGetX11Monitor(GLFWmonitor *monitor)
 
 GLFWAPI Window glfwGetX11Window(GLFWwindow *window)
 {
-    _GLFW_UNUSED(window);
-    NATIVE_ENTER_ZERO();
+    if (!_glfw.initialized)
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return 0;
+    }
+    _GLFWwindow *w = (_GLFWwindow *)window;
+    if (!w || !w->sdlWindow)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Invalid window handle");
+        return 0;
+    }
+    const SDL_PropertiesID props = SDL_GetWindowProperties(w->sdlWindow);
+    const Sint64 xid = props
+        ? SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)
+        : 0;
+    if (!xid)
+    {
+        nativeUnavailable();
+        return 0;
+    }
+    return (Window)xid;
 }
 
 /* Primary-selection access has no parallel in SDL; raise the platform
@@ -266,19 +338,58 @@ GLFWAPI int glfwGetGLXFBConfig(GLFWwindow *window, GLXFBConfig *config)
 
 GLFWAPI struct wl_display *glfwGetWaylandDisplay(void)
 {
-    NATIVE_ENTER();
+    if (!_glfw.initialized)
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return NULL;
+    }
+    void *display = SDL_GetPointerProperty(
+        SDL_GetGlobalProperties(),
+        SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER, NULL);
+    const SDL_PropertiesID props = display ? 0 : firstWindowProperties();
+    if (!display && props)
+        display = SDL_GetPointerProperty(props,
+                                         SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
+                                         NULL);
+    if (!display)
+    {
+        nativeUnavailable();
+        return NULL;
+    }
+    return (struct wl_display *)display;
 }
 
 GLFWAPI struct wl_output *glfwGetWaylandMonitor(GLFWmonitor *monitor)
 {
-    _GLFW_UNUSED(monitor);
-    NATIVE_ENTER();
+    if (!_glfw.initialized)
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return NULL;
+    }
+    _GLFWmonitor *m = (_GLFWmonitor *)monitor;
+    if (!m)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Invalid monitor handle");
+        return NULL;
+    }
+    const SDL_PropertiesID props = SDL_GetDisplayProperties(m->displayID);
+    void *output = props
+        ? SDL_GetPointerProperty(props,
+                                 SDL_PROP_DISPLAY_WAYLAND_WL_OUTPUT_POINTER,
+                                 NULL)
+        : NULL;
+    if (!output)
+    {
+        nativeUnavailable();
+        return NULL;
+    }
+    return (struct wl_output *)output;
 }
 
 GLFWAPI struct wl_surface *glfwGetWaylandWindow(GLFWwindow *window)
 {
-    _GLFW_UNUSED(window);
-    NATIVE_ENTER();
+    return (struct wl_surface *)windowPointerProperty(
+        window, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER);
 }
 
 /* ------------------------------------------------------------------ */
