@@ -69,9 +69,15 @@ int main(void)
     CHECK(glfwGetError(NULL) == GLFW_NO_ERROR, "glfwGetError is clean pre-init");
 
     /* Pre-init error path: every function raises GLFW_NOT_INITIALIZED. */
+    const char *errDesc = NULL;
     glfwPollEvents();
-    CHECK(glfwGetError(NULL) == GLFW_NOT_INITIALIZED,
+    CHECK(glfwGetError(&errDesc) == GLFW_NOT_INITIALIZED,
           "glfwPollEvents before init raises GLFW_NOT_INITIALIZED");
+    CHECK(errDesc != NULL && errDesc[0] != '\0',
+          "glfwGetError returns a description");
+    const char *noDesc = (const char *)&major;
+    CHECK(glfwGetError(&noDesc) == GLFW_NO_ERROR && noDesc == NULL,
+          "glfwGetError clears error and returns NULL description");
 
     CHECK(glfwInit() == GLFW_TRUE, "glfwInit succeeds");
     CHECK(glfwGetError(NULL) == GLFW_NO_ERROR, "no error after init");
@@ -120,8 +126,17 @@ int main(void)
               mode ? mode->width : 0, mode ? mode->height : 0);
 
         const GLFWgammaramp *ramp = glfwGetGammaRamp(primary);
-        CHECK(ramp != NULL && ramp->size == 256, "glfwGetGammaRamp size=%d",
-              ramp ? (int)ramp->size : -1);
+        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
+        {
+            CHECK(ramp == NULL, "glfwGetGammaRamp unsupported on Wayland");
+            CHECK(glfwGetError(NULL) == GLFW_FEATURE_UNAVAILABLE,
+                  "Wayland gamma ramp raises GLFW_FEATURE_UNAVAILABLE");
+        }
+        else
+        {
+            CHECK(ramp != NULL && ramp->size == 256,
+                  "glfwGetGammaRamp size=%d", ramp ? (int)ramp->size : -1);
+        }
     }
 
     /* Joystick enumeration must not crash and must be consistent. */
@@ -226,6 +241,10 @@ int main(void)
 
     glfwGetKey(window, GLFW_KEY_ESCAPE);
     glfwGetKeyName(GLFW_KEY_A, 0);
+    CHECK(glfwGetKeyName(GLFW_KEY_ESCAPE, -1) == NULL,
+          "glfwGetKeyName returns NULL for non-printable keys");
+    CHECK(glfwGetKeyName(GLFW_KEY_A, -1) != NULL,
+          "glfwGetKeyName returns a name for printable keys");
     glfwGetKeyScancode(GLFW_KEY_ESCAPE);
     glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT);
     double mx = -1, my = -1;
@@ -307,11 +326,20 @@ int main(void)
     CHECK(glfwSetWindowCloseCallback(window, NULL) == NULL,
           "glfwSetWindowCloseCallback registers");
 
-    /* Native access is expected to be unavailable -> NULL plus an error. */
+    /* Native access uses SDL window properties where the driver exposes
+     * them, otherwise reports GLFW_PLATFORM_UNAVAILABLE. */
     glfwGetError(NULL); /* clear */
-    CHECK(glfwGetX11Window(window) == 0, "glfwGetX11Window returns 0");
-    CHECK(glfwGetError(NULL) == GLFW_PLATFORM_UNAVAILABLE,
-          "glfwGetX11Window raises GLFW_PLATFORM_UNAVAILABLE");
+    const unsigned long x11Window = (unsigned long)glfwGetX11Window(window);
+    if (x11Window == 0)
+    {
+        CHECK(glfwGetError(NULL) == GLFW_PLATFORM_UNAVAILABLE,
+              "glfwGetX11Window raises GLFW_PLATFORM_UNAVAILABLE when unavailable");
+    }
+    else
+    {
+        CHECK(glfwGetError(NULL) == GLFW_NO_ERROR,
+              "glfwGetX11Window returns native handle when available");
+    }
     glfwGetError(NULL);
 
     /* Event pumping */
@@ -322,6 +350,16 @@ int main(void)
     glfwPollEvents();
     CHECK(glfwGetError(NULL) == GLFW_NO_ERROR,
           "glfwPostEmptyEvent leaves no error");
+
+    {
+        const double start = glfwGetTime();
+        glfwPostEmptyEvent();
+        glfwWaitEventsTimeout(1.0);
+        CHECK(glfwGetTime() - start < 0.5,
+              "glfwWaitEventsTimeout wakes on posted event");
+        CHECK(glfwGetError(NULL) == GLFW_NO_ERROR,
+              "glfwWaitEventsTimeout leaves no error");
+    }
 
     /* GLFW_NO_API window: no GL context */
     glfwMakeContextCurrent(window);

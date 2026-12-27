@@ -98,6 +98,10 @@ if(GLFW_SDL_SMOKE_TEST)
     target_link_libraries(glfw_smoke_test PRIVATE glfw)
     target_include_directories(glfw_smoke_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    enable_testing()
+    add_test(NAME glfw_smoke_test COMMAND glfw_smoke_test)
+    set_tests_properties(glfw_smoke_test PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 endif()
 
 include(GNUInstallDirs)
