@@ -6,7 +6,12 @@
 
 #include "internal.h"
 
-_GLFWglobal _glfw;
+#include <SDL3/SDL_vulkan.h>
+
+_GLFWglobal _glfw = {
+    .requestedPlatform = GLFW_ANY_PLATFORM,
+    .joystickHatButtons = true,
+};
 
 /* Resolve the "GLFW platform" token from the SDL video driver name. */
 static int platformFromSdlDriver(const char *driver)
@@ -19,25 +24,9 @@ static int platformFromSdlDriver(const char *driver)
         return GLFW_PLATFORM_WAYLAND;
     if (SDL_strcmp(driver, "cocoa") == 0)
         return GLFW_PLATFORM_COCOA;
+    if (SDL_strcmp(driver, "windows") == 0)
+        return GLFW_PLATFORM_WIN32;
     return GLFW_PLATFORM_NULL;
-}
-
-/* Best-effort pre-init platform detection (used by glfwGetPlatform). */
-static int detectPlatformPreInit(void)
-{
-#if defined(__APPLE__)
-    return GLFW_PLATFORM_COCOA;
-#elif defined(_WIN32)
-    return GLFW_PLATFORM_NULL; /* shim targets POSIX only */
-#else
-    const char *session = SDL_getenv("XDG_SESSION_TYPE");
-    if (session && SDL_strcasecmp(session, "wayland") == 0 &&
-        SDL_getenv("WAYLAND_DISPLAY"))
-        return GLFW_PLATFORM_WAYLAND;
-    if (SDL_getenv("WAYLAND_DISPLAY"))
-        return GLFW_PLATFORM_WAYLAND;
-    return GLFW_PLATFORM_X11;
-#endif
 }
 
 GLFWAPI int glfwInit(void)
@@ -45,15 +34,28 @@ GLFWAPI int glfwInit(void)
     Uint32 sdlSubsystems = SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD;
 
     if (_glfw.initialized)
-    {
-        _glfw.refcount++;
         return GLFW_TRUE;
-    }
+
+    /* Preserve configuration supplied before glfwInit(). */
+    const int requestedPlatform = _glfw.requestedPlatform;
+    const bool joystickHatButtons = _glfw.joystickHatButtons;
+    const bool managePreeditCandidates = _glfw.managePreeditCandidates;
+    const bool allocatorSet = _glfw.allocatorSet;
+    const GLFWallocator allocator = _glfw.allocator;
+    void (*vkLoader)(void) = _glfw.vkLoader;
+    const GLFWjoystickfun joystickCallback = _glfw.joystickCallback;
+    const GLFWmonitorfun monitorCallback = _glfw.monitorCallback;
 
     memset(&_glfw, 0, sizeof(_glfw));
-    _glfw.requestedPlatform = GLFW_ANY_PLATFORM;
+    _glfw.requestedPlatform = requestedPlatform;
     _glfw.resolvedPlatform  = GLFW_PLATFORM_NULL;
-    _glfw.joystickHatButtons = GLFW_TRUE;   /* GLFW default */
+    _glfw.joystickHatButtons = joystickHatButtons;
+    _glfw.managePreeditCandidates = managePreeditCandidates;
+    _glfw.allocatorSet = allocatorSet;
+    _glfw.allocator = allocator;
+    _glfw.vkLoader = vkLoader;
+    _glfw.joystickCallback = joystickCallback;
+    _glfw.monitorCallback = monitorCallback;
 
     _glfwInitKeyTables();
 
@@ -70,8 +72,19 @@ GLFWAPI int glfwInit(void)
         case GLFW_PLATFORM_WAYLAND:
             SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
             break;
+#if defined(_WIN32)
+        case GLFW_PLATFORM_WIN32:
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "windows");
+            break;
+#endif
+#if defined(__APPLE__)
+        case GLFW_PLATFORM_COCOA:
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "cocoa");
+            break;
+#endif
         case GLFW_ANY_PLATFORM:
         default:
+            SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
             break;
     }
 
@@ -94,7 +107,6 @@ GLFWAPI int glfwInit(void)
     _glfwRefreshJoysticks();
 
     _glfw.initialized = GLFW_TRUE;
-    _glfw.refcount = 1;
 
     /* Establish default window hints (games may override via glfwWindowHint). */
     glfwDefaultWindowHints();
@@ -131,15 +143,24 @@ GLFWAPI void glfwTerminate(void)
     if (_glfw.clipboard)
         free(_glfw.clipboard);
     _glfw.clipboard = NULL;
+    _glfw.clipboardLen = 0;
+    _glfw.clipboardCap = 0;
+    _glfwFreeHintStrings();
 
     for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
     {
         _GLFWjoystick *js = &_glfw.joysticks[i];
-        if (js->sdlGamepad)
-            SDL_CloseGamepad(js->sdlGamepad);
-        else if (js->sdlJoystick)
-            SDL_CloseJoystick(js->sdlJoystick);
+        _glfwCloseJoystickSlot(js);
+        free(js->axes);
+        free(js->buttons);
+        free(js->hats);
         memset(js, 0, sizeof(*js));
+    }
+
+    if (_glfw.vkLoaded)
+    {
+        SDL_Vulkan_UnloadLibrary();
+        _glfw.vkLoaded = false;
     }
 
     SDL_Quit();
@@ -149,7 +170,6 @@ GLFWAPI void glfwTerminate(void)
     _glfwRestoreLogOutput();
 
     _glfw.initialized = GLFW_FALSE;
-    _glfw.refcount = 0;
     _glfw.resolvedPlatform = GLFW_PLATFORM_NULL;
 }
 
@@ -164,6 +184,7 @@ GLFWAPI void glfwInitHint(int hint, int value)
                 case GLFW_PLATFORM_X11:
                 case GLFW_PLATFORM_WAYLAND:
                 case GLFW_PLATFORM_COCOA:
+                case GLFW_PLATFORM_WIN32:
                     _glfw.requestedPlatform = value;
                     break;
                 default:
@@ -177,9 +198,16 @@ GLFWAPI void glfwInitHint(int hint, int value)
             _glfw.joystickHatButtons = value ? GLFW_TRUE : GLFW_FALSE;
             break;
 
+        case GLFW_MANAGE_PREEDIT_CANDIDATE:
+            _glfw.managePreeditCandidates = value ? true : false;
+            break;
+
         case GLFW_ANGLE_PLATFORM_TYPE:
         case GLFW_COCOA_CHDIR_RESOURCES:
         case GLFW_COCOA_MENUBAR:
+        case GLFW_X11_XCB_VULKAN_SURFACE:
+        case GLFW_X11_ONTHESPOT:
+        case GLFW_WAYLAND_LIBDECOR:
             /* Not applicable to the SDL backend; accepted and ignored. */
             break;
 
@@ -215,7 +243,10 @@ GLFWAPI void glfwInitAllocator(const GLFWallocator *allocator)
 GLFWAPI int glfwGetPlatform(void)
 {
     if (!_glfw.initialized)
-        return detectPlatformPreInit();
+    {
+        _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
+        return 0;
+    }
     return _glfw.resolvedPlatform;
 }
 
@@ -237,6 +268,13 @@ GLFWAPI int glfwPlatformSupported(int platform)
 
         case GLFW_PLATFORM_COCOA:
 #if defined(__APPLE__)
+            return GLFW_TRUE;
+#else
+            return GLFW_FALSE;
+#endif
+
+        case GLFW_PLATFORM_WIN32:
+#if defined(_WIN32)
             return GLFW_TRUE;
 #else
             return GLFW_FALSE;

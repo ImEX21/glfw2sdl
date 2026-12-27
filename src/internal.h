@@ -184,7 +184,6 @@ typedef struct _GLFWjoystick
 typedef struct _GLFWglobal
 {
     bool initialized;
-    int refcount;
 
     _GLFWwindow  *windowList;
     _GLFWmonitor *monitorList;
@@ -196,12 +195,13 @@ typedef struct _GLFWglobal
     int requestedPlatform;        /* GLFW_ANY_PLATFORM / GLFW_PLATFORM_* */
     int resolvedPlatform;         /* GLFW_PLATFORM_* after init */
     bool joystickHatButtons;      /* GLFW_JOYSTICK_HAT_BUTTONS (default true) */
+    bool managePreeditCandidates; /* GLFW_MANAGE_PREEDIT_CANDIDATE */
 
     GLFWjoystickfun joystickCallback;
     GLFWmonitorfun   monitorCallback;
 
     /* Init-time configuration accepted for GLFW compatibility.
-     * The shim always allocates through libc (documented in README). */
+     * The shim always allocates through libc. */
     bool allocatorSet;
     GLFWallocator allocator;
 
@@ -255,6 +255,7 @@ _GLFWwindow *_glfwFindWindowByID(SDL_WindowID id);
 void _glfwDestroyWindow(_GLFWwindow *window);
 bool _glfwCreateContext(_GLFWwindow *window, _GLFWwindow *share);
 void _glfwApplyContextAttributes(_GLFWwindow *window);
+void _glfwFreeHintStrings(void);
 
 /* monitor.c */
 void _glfwRefreshMonitors(void);
