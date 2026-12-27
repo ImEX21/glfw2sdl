@@ -20,32 +20,53 @@
  * provides.  Implementations must live in this module because their
  * parameter types only exist when the Vulkan headers are included. */
 
+static bool ensureVulkanLoaded(void)
+{
+    if (_glfw.vkLoaded)
+        return true;
+    if (!SDL_Vulkan_LoadLibrary(NULL))
+        return false;
+    _glfw.vkLoaded = true;
+    return true;
+}
+
 GLFWAPI void glfwInitVulkanLoader(PFN_vkGetInstanceProcAddr loader)
 {
-    /* SDL owns the Vulkan loader; a custom loader cannot be handed to it
-     * before initialization.  Accept and remember for API compatibility. */
     _glfw.vkLoader = (void (*)(void))loader;
 }
 
 GLFWAPI GLFWvkproc glfwGetInstanceProcAddress(VkInstance instance,
                                               const char *procname)
 {
-    _GLFW_UNUSED(instance);
-    _GLFW_UNUSED(procname);
-
     if (!_glfw.initialized)
     {
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return NULL;
     }
+    if (!procname)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Procedure name is NULL");
+        return NULL;
+    }
 
-    /* SDL3 exposes no way to resolve instance/device entry points, so no
-     * Vulkan function can be handed out beyond what the loader or the
-     * application's own vkGetInstanceProcAddr already provides. */
-    _glfwInputError(GLFW_API_UNAVAILABLE,
-                    "Instance function loading is not supported through the "
-                    "SDL-backed GLFW shim (use vkGetInstanceProcAddr directly)");
-    return NULL;
+    PFN_vkGetInstanceProcAddr loader = (PFN_vkGetInstanceProcAddr)_glfw.vkLoader;
+    if (!loader)
+    {
+        if (!ensureVulkanLoaded())
+        {
+            _glfwInputError(GLFW_API_UNAVAILABLE,
+                            "No Vulkan loader available: %s", SDL_GetError());
+            return NULL;
+        }
+        loader = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+    }
+    if (!loader)
+    {
+        _glfwInputError(GLFW_API_UNAVAILABLE,
+                        "Vulkan loader does not provide vkGetInstanceProcAddr");
+        return NULL;
+    }
+    return (GLFWvkproc)loader(instance, procname);
 }
 
 GLFWAPI int glfwVulkanSupported(void)
@@ -56,32 +77,30 @@ GLFWAPI int glfwVulkanSupported(void)
         return GLFW_FALSE;
     }
 
-    if (!SDL_Vulkan_LoadLibrary(NULL))
-        return GLFW_FALSE;
-
-    _glfw.vkLoaded = true;
-    return GLFW_TRUE;
+    return ensureVulkanLoaded() ? GLFW_TRUE : GLFW_FALSE;
 }
 
 GLFWAPI const char **glfwGetRequiredInstanceExtensions(uint32_t *count)
 {
-    *count = 0;
+    if (count)
+        *count = 0;
 
     if (!_glfw.initialized)
     {
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return NULL;
     }
-
-    if (!_glfw.vkLoaded)
+    if (!count)
     {
-        if (!SDL_Vulkan_LoadLibrary(NULL))
-        {
-            _glfwInputError(GLFW_API_UNAVAILABLE,
-                            "No Vulkan loader available: %s", SDL_GetError());
-            return NULL;
-        }
-        _glfw.vkLoaded = true;
+        _glfwInputError(GLFW_INVALID_VALUE, "Extension count pointer is NULL");
+        return NULL;
+    }
+
+    if (!ensureVulkanLoaded())
+    {
+        _glfwInputError(GLFW_API_UNAVAILABLE,
+                        "No Vulkan loader available: %s", SDL_GetError());
+        return NULL;
     }
 
     Uint32 n = 0;
@@ -90,9 +109,13 @@ GLFWAPI const char **glfwGetRequiredInstanceExtensions(uint32_t *count)
         return NULL;
 
     /* GLFW returns a NULL-terminated array; SDL returns only the count. */
-    const Uint32 cap = sizeof(_glfw.vkText) / sizeof(_glfw.vkText[0]);
+    const Uint32 cap = (Uint32)(sizeof(_glfw.vkText) / sizeof(_glfw.vkText[0]));
     if (n >= cap)
-        n = cap - 1;
+    {
+        _glfwInputError(GLFW_API_UNAVAILABLE,
+                        "Too many required Vulkan instance extensions");
+        return NULL;
+    }
 
     _glfw.vkTextCount = n;
     for (Uint32 i = 0; i < n; i++)
@@ -119,15 +142,11 @@ GLFWAPI int glfwGetPhysicalDevicePresentationSupport(VkInstance instance,
         return GLFW_FALSE;
     }
 
-    if (!_glfw.vkLoaded)
+    if (!ensureVulkanLoaded())
     {
-        if (!SDL_Vulkan_LoadLibrary(NULL))
-        {
-            _glfwInputError(GLFW_API_UNAVAILABLE,
-                            "No Vulkan loader available: %s", SDL_GetError());
-            return GLFW_FALSE;
-        }
-        _glfw.vkLoaded = true;
+        _glfwInputError(GLFW_API_UNAVAILABLE,
+                        "No Vulkan loader available: %s", SDL_GetError());
+        return GLFW_FALSE;
     }
 
     return SDL_Vulkan_GetPresentationSupport(instance, device, queuefamily)
@@ -157,15 +176,18 @@ GLFWAPI VkResult glfwCreateWindowSurface(VkInstance instance,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    if (!_glfw.vkLoaded)
+    if (!ensureVulkanLoaded())
     {
-        if (!SDL_Vulkan_LoadLibrary(NULL))
-        {
-            _glfwInputError(GLFW_API_UNAVAILABLE,
-                            "No Vulkan loader available: %s", SDL_GetError());
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        _glfw.vkLoaded = true;
+        _glfwInputError(GLFW_API_UNAVAILABLE,
+                        "No Vulkan loader available: %s", SDL_GetError());
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    if (!window->sdlVulkan)
+    {
+        _glfwInputError(GLFW_PLATFORM_ERROR,
+                        "Window was not created with Vulkan support");
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
 
     if (!SDL_Vulkan_CreateSurface(window->sdlWindow, instance, allocator, surface))
