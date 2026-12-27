@@ -9,6 +9,8 @@
 
 #include "internal.h"
 
+#include <math.h>
+
 /* ------------------------------------------------------------------ */
 /* UTF-8 helper for the character callback                             */
 /* ------------------------------------------------------------------ */
@@ -17,40 +19,70 @@ static const char *utf8Next(const char *p, Uint32 *codepoint)
 {
     const unsigned char *s = (const unsigned char *)p;
     Uint32 cp;
+    size_t advance = 1;
 
     if (s[0] < 0x80)
     {
         cp = s[0];
-        p += 1;
     }
-    else if ((s[0] & 0xE0) == 0xC0)
+    else if ((s[0] & 0xE0) == 0xC0 && s[1] != 0)
     {
         cp = (Uint32)(s[0] & 0x1F) << 6 | (Uint32)(s[1] & 0x3F);
-        p += 2;
+        advance = 2;
     }
-    else if ((s[0] & 0xF0) == 0xE0)
+    else if ((s[0] & 0xF0) == 0xE0 && s[1] != 0 && s[2] != 0)
     {
         cp = (Uint32)(s[0] & 0x0F) << 12 |
              (Uint32)(s[1] & 0x3F) << 6 |
              (Uint32)(s[2] & 0x3F);
-        p += 3;
+        advance = 3;
     }
-    else if ((s[0] & 0xF8) == 0xF0)
+    else if ((s[0] & 0xF8) == 0xF0 && s[1] != 0 && s[2] != 0 && s[3] != 0)
     {
         cp = (Uint32)(s[0] & 0x07) << 18 |
              (Uint32)(s[1] & 0x3F) << 12 |
              (Uint32)(s[2] & 0x3F) << 6 |
              (Uint32)(s[3] & 0x3F);
-        p += 4;
+        advance = 4;
     }
     else
     {
         cp = 0xFFFD; /* replacement character */
-        p += 1;
     }
 
     *codepoint = cp;
-    return p;
+    return p + advance;
+}
+
+static unsigned int *utf8ToCodepointsAlloc(const char *text, int *count)
+{
+    *count = 0;
+    if (!text || !text[0])
+        return NULL;
+
+    int n = 0;
+    for (const char *p = text; *p; )
+    {
+        Uint32 codepoint;
+        p = utf8Next(p, &codepoint);
+        n++;
+    }
+    if (n <= 0)
+        return NULL;
+
+    unsigned int *codepoints = malloc((size_t)n * sizeof(*codepoints));
+    if (!codepoints)
+        return NULL;
+
+    int i = 0;
+    for (const char *p = text; *p; )
+    {
+        Uint32 codepoint;
+        p = utf8Next(p, &codepoint);
+        codepoints[i++] = codepoint;
+    }
+    *count = n;
+    return codepoints;
 }
 
 /* ------------------------------------------------------------------ */
@@ -119,36 +151,8 @@ static void handleEditingEvent(_GLFWwindow *window, const SDL_TextEditingEvent *
     if (!window->preeditCb)
         return;
 
-    int count = 0;
-    if (eev->text)
-    {
-        for (const char *q = eev->text; *q; )
-        {
-            Uint32 codepoint;
-            q = utf8Next(q, &codepoint);
-            count++;
-        }
-    }
-
-    unsigned int stackCodepoints[64];
-    unsigned int *codepoints = stackCodepoints;
-    if (count > (int)(sizeof(stackCodepoints) / sizeof(stackCodepoints[0])))
-    {
-        codepoints = malloc((size_t)count * sizeof(*codepoints));
-        if (!codepoints)
-            return;
-    }
-
     int n = 0;
-    if (eev->text)
-    {
-        for (const char *q = eev->text; *q; )
-        {
-            Uint32 codepoint;
-            q = utf8Next(q, &codepoint);
-            codepoints[n++] = codepoint;
-        }
-    }
+    unsigned int *codepoints = utf8ToCodepointsAlloc(eev->text, &n);
 
     int caret = eev->start;
     if (caret < 0 || caret > n)
@@ -159,8 +163,62 @@ static void handleEditingEvent(_GLFWwindow *window, const SDL_TextEditingEvent *
                       n > 0 ? 1 : 0, n > 0 ? &blockSize : NULL,
                       0, caret);
 
-    if (codepoints != stackCodepoints)
-        free(codepoints);
+    free(codepoints);
+}
+
+void _glfwClearPreeditCandidates(_GLFWwindow *window)
+{
+    if (!window)
+        return;
+    if (window->preeditCandidates)
+    {
+        for (int i = 0; i < window->preeditCandidateCount; i++)
+            free(window->preeditCandidates[i]);
+        free(window->preeditCandidates);
+    }
+    free(window->preeditCandidateLengths);
+    window->preeditCandidates = NULL;
+    window->preeditCandidateLengths = NULL;
+    window->preeditCandidateCount = 0;
+    window->preeditCandidateSelected = -1;
+}
+
+static void handleEditingCandidatesEvent(_GLFWwindow *window,
+                                         const SDL_TextEditingCandidatesEvent *cev)
+{
+    _glfwClearPreeditCandidates(window);
+
+    const int count = cev->num_candidates > 0 ? (int)cev->num_candidates : 0;
+    window->preeditCandidateSelected = (int)cev->selected_candidate;
+
+    if (count > 0 && cev->candidates)
+    {
+        window->preeditCandidates = calloc((size_t)count,
+                                           sizeof(*window->preeditCandidates));
+        window->preeditCandidateLengths = calloc((size_t)count,
+                                                 sizeof(*window->preeditCandidateLengths));
+        if (!window->preeditCandidates || !window->preeditCandidateLengths)
+        {
+            _glfwClearPreeditCandidates(window);
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            int len = 0;
+            unsigned int *candidate =
+                utf8ToCodepointsAlloc(cev->candidates[i], &len);
+            window->preeditCandidates[i] = candidate;
+            window->preeditCandidateLengths[i] = len;
+        }
+        window->preeditCandidateCount = count;
+    }
+
+    if (window->preeditCandidateCb)
+        window->preeditCandidateCb((GLFWwindow *)window,
+                                   window->preeditCandidateCount,
+                                   window->preeditCandidateSelected,
+                                   0, window->preeditCandidateCount);
 }
 
 static void handleMouseMotion(_GLFWwindow *window, const SDL_MouseMotionEvent *mev)
@@ -333,12 +391,16 @@ static void handleWindowEvent(const SDL_WindowEvent *wev)
              * released the grab or changed cursor visibility while the
              * window was unfocused. */
             _glfwApplyCursor(window);
+            if (window->imeEnabled && window->imeStatusCb)
+                window->imeStatusCb((GLFWwindow *)window);
             break;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             if (window->focusCb)
                 window->focusCb((GLFWwindow *)window, GLFW_FALSE);
             resetWindowInput(window);
+            if (window->fullscreen && window->autoIconify && !window->iconified)
+                SDL_MinimizeWindow(window->sdlWindow);
             /* A grabbed + hidden cursor (GLFW_CURSOR_DISABLED) is only
              * sensible while the window owns the grab; once it loses
              * focus, release everything so the pointer becomes usable
@@ -348,8 +410,10 @@ static void handleWindowEvent(const SDL_WindowEvent *wev)
                 SDL_SetWindowRelativeMouseMode(window->sdlWindow, false);
                 SDL_SetWindowMouseGrab(window->sdlWindow, false);
                 window->relativeMode = false;
-                SDL_ShowCursor();
             }
+            _glfwSyncCursorVisibility();
+            if (window->imeEnabled && window->imeStatusCb)
+                window->imeStatusCb((GLFWwindow *)window);
             break;
 
         case SDL_EVENT_WINDOW_MINIMIZED:
@@ -436,6 +500,15 @@ static void handleEvent(const SDL_Event *event)
             break;
         }
 
+        case SDL_EVENT_TEXT_EDITING_CANDIDATES:
+        {
+            _GLFWwindow *window =
+                _glfwFindWindowByID(event->edit_candidates.windowID);
+            if (window)
+                handleEditingCandidatesEvent(window, &event->edit_candidates);
+            break;
+        }
+
         case SDL_EVENT_MOUSE_MOTION:
         {
             _GLFWwindow *window = _glfwFindWindowByID(event->motion.windowID);
@@ -513,17 +586,21 @@ static void handleEvent(const SDL_Event *event)
 /* Public event API                                                    */
 /* ------------------------------------------------------------------ */
 
-void _glfwPumpEvents(void)
+int _glfwPumpEvents(void)
 {
     SDL_Event event;
-    while (SDL_PollEvent(&event))
-        handleEvent(&event);
+    int processed = 0;
 
-    /* Keep cursor visibility in sync with the actual grab state: the
-     * window system may have released a grab (focus loss, hotkey, ...)
-     * without the application noticing, leaving a hidden cursor behind. */
-    for (_GLFWwindow *window = _glfw.windowList; window; window = window->next)
-        _glfwReconcileCursor(window);
+    while (SDL_PollEvent(&event))
+    {
+        processed++;
+        handleEvent(&event);
+    }
+
+    /* Keep cursor visibility in sync with the focused window's cursor
+     * mode and the actual grab state. */
+    _glfwSyncCursorVisibility();
+    return processed;
 }
 
 GLFWAPI void glfwPollEvents(void)
@@ -564,15 +641,20 @@ GLFWAPI void glfwWaitEvents(void)
         return;
     }
 
-    while (true)
+    /* Process already-queued events first; otherwise block until an event
+     * arrives. */
+    if (_glfwPumpEvents() > 0)
+        return;
+
+    SDL_Event event;
+    if (!SDL_WaitEvent(&event))
     {
-        SDL_Event event;
-        SDL_WaitEvent(&event);
-        handleEvent(&event);
-        /* Process anything that arrived while we were blocked. */
-        _glfwPumpEvents();
+        _glfwInputError(GLFW_PLATFORM_ERROR,
+                        "SDL_WaitEvent failed: %s", SDL_GetError());
         return;
     }
+    handleEvent(&event);
+    _glfwPumpEvents();
 }
 
 GLFWAPI void glfwWaitEventsTimeout(double timeout)
@@ -582,15 +664,29 @@ GLFWAPI void glfwWaitEventsTimeout(double timeout)
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return;
     }
-    if (timeout != timeout || timeout < 0.0)
+    if (!isfinite(timeout) || timeout < 0.0)
     {
         _glfwInputError(GLFW_INVALID_VALUE, "Invalid wait timeout %f", timeout);
         return;
     }
 
-    SDL_Event event;
-    if (SDL_WaitEventTimeout(&event, (Sint32)(timeout * 1000.0)))
-        handleEvent(&event);
+    if (_glfwPumpEvents() > 0)
+        return;
+    if (timeout <= 0.0)
+        return;
 
-    _glfwPumpEvents();
+    const double maxSeconds = 2147483.0;
+    if (timeout > maxSeconds)
+        timeout = maxSeconds;
+
+    Sint32 milliseconds = (Sint32)(timeout * 1000.0);
+    if (milliseconds < 1)
+        milliseconds = 1;
+
+    SDL_Event event;
+    if (SDL_WaitEventTimeout(&event, milliseconds))
+    {
+        handleEvent(&event);
+        _glfwPumpEvents();
+    }
 }

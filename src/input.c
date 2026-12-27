@@ -23,20 +23,15 @@ void _glfwApplyCursor(_GLFWwindow *window)
             SDL_SetWindowRelativeMouseMode(window->sdlWindow, false);
             SDL_SetWindowMouseGrab(window->sdlWindow, false);
             window->relativeMode = false;
-            SDL_ShowCursor();
-            SDL_SetCursor(window->sdlCursor ? window->sdlCursor
-                                            : SDL_GetDefaultCursor());
             break;
 
         case GLFW_CURSOR_HIDDEN:
             SDL_SetWindowRelativeMouseMode(window->sdlWindow, false);
             SDL_SetWindowMouseGrab(window->sdlWindow, false);
             window->relativeMode = false;
-            SDL_HideCursor();
             break;
 
         case GLFW_CURSOR_DISABLED:
-            SDL_HideCursor();
             SDL_SetWindowMouseGrab(window->sdlWindow, true);
             SDL_SetWindowRelativeMouseMode(window->sdlWindow, true);
             window->relativeMode = true;
@@ -44,54 +39,58 @@ void _glfwApplyCursor(_GLFWwindow *window)
 
         case GLFW_CURSOR_CAPTURED:
             SDL_SetWindowMouseGrab(window->sdlWindow, true);
-            SDL_ShowCursor();
-            SDL_SetCursor(window->sdlCursor ? window->sdlCursor
-                                            : SDL_GetDefaultCursor());
             break;
 
         default:
             break;
     }
+
+    _glfwSyncCursorVisibility();
 }
 
-/* Per-frame cursor reconciliation.
- *
- * SDL's cursor visibility is global and a mouse grab can be released by
- * the window system (focus loss, a grab-release hotkey, ...) without the
- * application asking for it.  A cursor hidden for GLFW_CURSOR_DISABLED
- * would then stay invisible over the window until the pointer leaves it
- * or something re-sets the cursor shape.  Keep the cursor's visibility in
- * sync with whether the grab we hide it for is actually in effect.
- */
-void _glfwReconcileCursor(_GLFWwindow *window)
+/* SDL's cursor visibility is global while GLFW's cursor mode is per-window.
+ * Pick the focused/hovered window's cursor mode for the global visibility
+ * and shape, and keep it reconciled with any grab the window system may
+ * have released behind our back. */
+void _glfwSyncCursorVisibility(void)
 {
-    if (!window)
-        return;
+    _GLFWwindow *active = NULL;
 
-    switch (window->cursorMode)
+    for (_GLFWwindow *w = _glfw.windowList; w; w = w->next)
     {
-        case GLFW_CURSOR_DISABLED:
-            /* The cursor is hidden only while the grab it relies on is
-             * active; once the grab is gone the pointer must be visible. */
-            if (!SDL_GetWindowMouseGrab(window->sdlWindow))
-                SDL_ShowCursor();
-            else if (SDL_CursorVisible())
-                SDL_HideCursor();
+        const Uint64 flags = SDL_GetWindowFlags(w->sdlWindow);
+        if (flags & SDL_WINDOW_INPUT_FOCUS)
+        {
+            active = w;
             break;
+        }
+        if (!active && (flags & SDL_WINDOW_MOUSE_FOCUS))
+            active = w;
+    }
 
-        case GLFW_CURSOR_HIDDEN:
-            if (SDL_CursorVisible())
-                SDL_HideCursor();
-            break;
+    bool hide = false;
+    SDL_Cursor *shape = SDL_GetDefaultCursor();
 
-        case GLFW_CURSOR_NORMAL:
-        case GLFW_CURSOR_CAPTURED:
-            if (!SDL_CursorVisible())
-                SDL_ShowCursor();
-            break;
+    if (active)
+    {
+        shape = active->sdlCursor ? active->sdlCursor : SDL_GetDefaultCursor();
+        if (active->cursorMode == GLFW_CURSOR_HIDDEN)
+            hide = true;
+        else if (active->cursorMode == GLFW_CURSOR_DISABLED &&
+                 SDL_GetWindowMouseGrab(active->sdlWindow))
+            hide = true;
+    }
 
-        default:
-            break;
+    if (hide)
+    {
+        if (SDL_CursorVisible())
+            SDL_HideCursor();
+    }
+    else
+    {
+        if (!SDL_CursorVisible())
+            SDL_ShowCursor();
+        SDL_SetCursor(shape);
     }
 }
 
@@ -141,8 +140,10 @@ GLFWAPI void glfwSetInputMode(GLFWwindow *handle, int mode, int value)
             break;
         case GLFW_RAW_MOUSE_MOTION:
             window->rawMouseMotion = value ? true : false;
-            /* SDL's relative mode already provides raw-style motion deltas;
-             * the flag only has an effect with a disabled cursor. */
+            /* SDL relative mode delivers unscaled deltas by default; match the
+             * non-raw GLFW behaviour by enabling system scaling when disabled. */
+            SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
+                        window->rawMouseMotion ? "0" : "1");
             break;
 
         case GLFW_UNLIMITED_MOUSE_BUTTONS:
@@ -153,13 +154,22 @@ GLFWAPI void glfwSetInputMode(GLFWwindow *handle, int mode, int value)
             break;
 
         case GLFW_IME:
-            /* SDL ties IME activation to text input and offers no way to
-             * turn off the IME while keeping plain Unicode key input
-             * flowing.  Text input is always active (started at window
-             * creation), so only record the requested IME state here. */
-            window->imeEnabled = value ? true : false;
-            if (window->imeEnabled)
-                SDL_StartTextInput(window->sdlWindow);
+            if (value != GLFW_TRUE && value != GLFW_FALSE)
+            {
+                _glfwInputError(GLFW_INVALID_VALUE,
+                                "Invalid GLFW_IME value 0x%08X", value);
+                return;
+            }
+            if (window->imeEnabled != (value ? true : false))
+            {
+                window->imeEnabled = value ? true : false;
+                if (window->imeEnabled)
+                    SDL_StartTextInput(window->sdlWindow);
+                else
+                    SDL_StopTextInput(window->sdlWindow);
+                if (window->imeStatusCb)
+                    window->imeStatusCb((GLFWwindow *)window);
+            }
             break;
 
         default:
@@ -215,12 +225,7 @@ GLFWAPI int glfwRawMouseMotionSupported(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* IME (preedit delivered, candidates stored only)                     */
-/*                                                                     */
-/* SDL3 delivers committed text through SDL_EVENT_TEXT_INPUT and       */
-/* preedit text through SDL_EVENT_TEXT_EDITING, both of which are      */
-/* forwarded to the GLFW callbacks in events.c.  Candidate lists are    */
-/* not exposed through glfwGetPreeditCandidate yet.                    */
+/* IME (preedit and candidates forwarded from events.c)                */
 /* ------------------------------------------------------------------ */
 
 static void imeCheckInit(void)
@@ -310,20 +315,34 @@ GLFWAPI void glfwResetPreeditText(GLFWwindow *handle)
     imeCheckInit();
     if (!_glfw.initialized)
         return;
+    if (!window)
+        return;
 
     SDL_ClearComposition(window->sdlWindow);
+    _glfwClearPreeditCandidates(window);
+    window->preeditCandidateSelected = -1;
+    if (window->preeditCb)
+        window->preeditCb((GLFWwindow *)window, 0, NULL, 0, NULL, 0, 0);
+    if (window->preeditCandidateCb)
+        window->preeditCandidateCb((GLFWwindow *)window, 0, -1, 0, 0);
 }
 
 GLFWAPI unsigned int *glfwGetPreeditCandidate(GLFWwindow *handle,
                                               int index, int *textCount)
 {
-    _GLFW_UNUSED(handle);
-    _GLFW_UNUSED(index);
-    if (textCount) *textCount = 0;
+    if (textCount)
+        *textCount = 0;
     imeCheckInit();
-    /* Preedit candidates are only produced on Windows in real GLFW; the
-     * SDL backend without IME support has no candidates to return. */
-    return NULL;
+    if (!_glfw.initialized || !handle)
+        return NULL;
+
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    if (index < 0 || index >= window->preeditCandidateCount)
+        return NULL;
+
+    if (textCount)
+        *textCount = window->preeditCandidateLengths[index];
+    return window->preeditCandidates[index];
 }
 
 /* ------------------------------------------------------------------ */
@@ -342,10 +361,6 @@ GLFWAPI int glfwGetKey(GLFWwindow *handle, int key)
 
     if (key < 0 || key > GLFW_KEY_LAST)
     {
-        /* GLFW_KEY_UNKNOWN is never a real key; other out-of-range keys
-         * are rejected. */
-        if (key == GLFW_KEY_UNKNOWN)
-            return GLFW_RELEASE;
         _glfwInputError(GLFW_INVALID_ENUM, "Invalid key %i", key);
         return GLFW_RELEASE;
     }
@@ -374,6 +389,37 @@ GLFWAPI int glfwGetKeyScancode(int key)
     return (int)_glfwKeyToScan(key);
 }
 
+static bool isPrintableKey(int key)
+{
+    if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z)
+        return true;
+    if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9)
+        return true;
+    if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_EQUAL)
+        return true;
+
+    switch (key)
+    {
+        case GLFW_KEY_SPACE:
+        case GLFW_KEY_APOSTROPHE:
+        case GLFW_KEY_COMMA:
+        case GLFW_KEY_MINUS:
+        case GLFW_KEY_PERIOD:
+        case GLFW_KEY_SLASH:
+        case GLFW_KEY_SEMICOLON:
+        case GLFW_KEY_EQUAL:
+        case GLFW_KEY_LEFT_BRACKET:
+        case GLFW_KEY_BACKSLASH:
+        case GLFW_KEY_RIGHT_BRACKET:
+        case GLFW_KEY_GRAVE_ACCENT:
+        case GLFW_KEY_WORLD_1:
+        case GLFW_KEY_WORLD_2:
+            return true;
+        default:
+            return false;
+    }
+}
+
 GLFWAPI const char *glfwGetKeyName(int key, int scancode)
 {
     SDL_Scancode scan;
@@ -384,10 +430,10 @@ GLFWAPI const char *glfwGetKeyName(int key, int scancode)
         return NULL;
     }
 
-    if (scancode != -1)
-        scan = (SDL_Scancode)scancode;
-    else if (key != GLFW_KEY_UNKNOWN)
+    if (key != GLFW_KEY_UNKNOWN)
         scan = _glfwKeyToScan(key);
+    else if (scancode != -1)
+        scan = (SDL_Scancode)scancode;
     else
         return NULL;
 
@@ -399,6 +445,17 @@ GLFWAPI const char *glfwGetKeyName(int key, int scancode)
     const SDL_Keycode keyCode = SDL_GetKeyFromScancode(scan, SDL_GetModState(), true);
     if (keyCode == 0)
         return NULL;
+
+    const int resolvedKey = (key != GLFW_KEY_UNKNOWN) ? key : _glfwScanToKey(scan);
+    if (resolvedKey != GLFW_KEY_UNKNOWN)
+    {
+        if (!isPrintableKey(resolvedKey))
+            return NULL;
+    }
+    else if (keyCode < 0x20 || keyCode > 0x7E)
+    {
+        return NULL;
+    }
 
     const char *name = SDL_GetKeyName(keyCode);
     if (!name || !name[0])
@@ -757,7 +814,10 @@ GLFWAPI uint64_t glfwGetTimerFrequency(void)
 _GLFWjoystick *_glfwSlot(int jid)
 {
     if (jid < GLFW_JOYSTICK_1 || jid > GLFW_JOYSTICK_LAST)
+    {
+        _glfwInputError(GLFW_INVALID_ENUM, "Invalid joystick ID %i", jid);
         return NULL;
+    }
     return &_glfw.joysticks[jid];
 }
 
@@ -767,59 +827,132 @@ SDL_JoystickID _glfwJoystickSlotToSDL(int jid)
     return js ? js->instanceID : 0;
 }
 
-/* (Re)map GLFW joystick slots 1..16 onto the currently connected SDL
- * joysticks (in SDL's enumeration order), keeping device identity. */
+static bool joystickIdInList(const SDL_JoystickID *ids, int count,
+                             SDL_JoystickID id)
+{
+    for (int i = 0; i < count; i++)
+    {
+        if (ids[i] == id)
+            return true;
+    }
+    return false;
+}
+
+void _glfwCloseJoystickSlot(_GLFWjoystick *js)
+{
+    if (!js)
+        return;
+
+    if (js->sdlGamepad)
+    {
+        /* The joystick handle came from SDL_GetGamepadJoystick() and is
+         * owned by the gamepad; closing the gamepad closes it as well. */
+        SDL_CloseGamepad(js->sdlGamepad);
+        js->sdlGamepad = NULL;
+        js->sdlJoystick = NULL;
+    }
+    else if (js->sdlJoystick)
+    {
+        SDL_CloseJoystick(js->sdlJoystick);
+        js->sdlJoystick = NULL;
+    }
+}
+
+/* Map GLFW joystick slots 1..16 onto connected SDL joysticks while keeping
+ * existing devices in their slots and preserving device identity. */
 void _glfwRefreshJoysticks(void)
 {
-    SDL_JoystickID previous[GLFW_JOYSTICK_LAST + 1];
+    SDL_JoystickID oldIDs[GLFW_JOYSTICK_LAST + 1];
+    bool oldPresent[GLFW_JOYSTICK_LAST + 1];
     int count = 0;
     SDL_JoystickID *ids = SDL_GetJoysticks(&count);
 
+    if (count < 0)
+        count = 0;
+
     for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
     {
-        previous[i] = _glfw.joysticks[i].instanceID;
-        _glfw.joysticks[i].instanceID = 0;
-        _glfw.joysticks[i].isGamepad = false;
+        oldIDs[i] = _glfw.joysticks[i].instanceID;
+        oldPresent[i] = oldIDs[i] != 0;
     }
 
+    /* Keep still-connected devices in their current slots. */
+    for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
+    {
+        _GLFWjoystick *js = &_glfw.joysticks[i];
+        const bool stillPresent = oldIDs[i] != 0 &&
+                                  joystickIdInList(ids, count, oldIDs[i]);
+        if (stillPresent)
+        {
+            const bool nowGamepad = SDL_IsGamepad(oldIDs[i]) ? true : false;
+            if (js->isGamepad != nowGamepad)
+            {
+                _glfwCloseJoystickSlot(js);
+                js->isGamepad = nowGamepad;
+            }
+            SDL_GUIDToString(SDL_GetJoystickGUIDForID(oldIDs[i]),
+                             js->guidString, sizeof(js->guidString));
+            continue;
+        }
+
+        _glfwCloseJoystickSlot(js);
+        js->instanceID = 0;
+        js->isGamepad = false;
+        js->guidString[0] = '\0';
+        if (oldPresent[i])
+            js->userPointer = NULL;
+    }
+
+    /* Assign newly connected devices to the lowest free slots. */
     if (ids)
     {
-        for (int i = 0; i < count && i <= GLFW_JOYSTICK_LAST; i++)
+        for (int j = 0; j < count; j++)
         {
-            _GLFWjoystick *js = &_glfw.joysticks[i];
-            js->instanceID = ids[i];
-            js->isGamepad = SDL_IsGamepad(ids[i]) ? true : false;
-            SDL_GUIDToString(SDL_GetJoystickGUIDForID(ids[i]),
-                             js->guidString, sizeof(js->guidString));
-
-            /* Keep handles open if the same device is still connected. */
-            if (previous[i] != ids[i])
+            bool alreadyMapped = false;
+            for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
             {
-                if (js->sdlGamepad)
-                { SDL_CloseGamepad(js->sdlGamepad); js->sdlGamepad = NULL; }
-                if (js->sdlJoystick)
-                { SDL_CloseJoystick(js->sdlJoystick); js->sdlJoystick = NULL; }
+                if (_glfw.joysticks[i].instanceID == ids[j])
+                {
+                    alreadyMapped = true;
+                    break;
+                }
             }
+            if (alreadyMapped)
+                continue;
+
+            int slot = -1;
+            for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
+            {
+                if (_glfw.joysticks[i].instanceID == 0)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+                break;
+
+            _GLFWjoystick *js = &_glfw.joysticks[slot];
+            _glfwCloseJoystickSlot(js);
+            js->instanceID = ids[j];
+            js->isGamepad = SDL_IsGamepad(ids[j]) ? true : false;
+            SDL_GUIDToString(SDL_GetJoystickGUIDForID(ids[j]),
+                             js->guidString, sizeof(js->guidString));
+            js->userPointer = NULL;
         }
         SDL_free(ids);
     }
 
-    /* For slots that are no longer mapped, close and notify. */
-    for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
+    if (_glfw.initialized && _glfw.joystickCallback)
     {
-        _GLFWjoystick *js = &_glfw.joysticks[i];
-        if (js->instanceID == 0 && previous[i] != 0)
+        for (int i = 0; i <= GLFW_JOYSTICK_LAST; i++)
         {
-            if (js->sdlGamepad)
-            { SDL_CloseGamepad(js->sdlGamepad); js->sdlGamepad = NULL; }
-            if (js->sdlJoystick)
-            { SDL_CloseJoystick(js->sdlJoystick); js->sdlJoystick = NULL; }
-            if (_glfw.initialized && _glfw.joystickCallback)
+            const bool newPresent = _glfw.joysticks[i].instanceID != 0;
+            const SDL_JoystickID newID = _glfw.joysticks[i].instanceID;
+
+            if (oldPresent[i] && (!newPresent || oldIDs[i] != newID))
                 _glfw.joystickCallback(i, GLFW_DISCONNECTED);
-        }
-        else if (js->instanceID != 0 && previous[i] == 0)
-        {
-            if (_glfw.initialized && _glfw.joystickCallback)
+            if (newPresent && (!oldPresent[i] || oldIDs[i] != newID))
                 _glfw.joystickCallback(i, GLFW_CONNECTED);
         }
     }
@@ -834,7 +967,8 @@ static SDL_Joystick *slotJoystick(_GLFWjoystick *js)
     {
         if (js->isGamepad)
         {
-            js->sdlGamepad = SDL_OpenGamepad(js->instanceID);
+            if (!js->sdlGamepad)
+                js->sdlGamepad = SDL_OpenGamepad(js->instanceID);
             js->sdlJoystick = js->sdlGamepad ? SDL_GetGamepadJoystick(js->sdlGamepad) : NULL;
         }
         else
@@ -857,7 +991,8 @@ GLFWAPI int glfwJoystickPresent(int jid)
 
 GLFWAPI const float *glfwGetJoystickAxes(int jid, int *count)
 {
-    *count = 0;
+    if (count)
+        *count = 0;
     _GLFWjoystick *js = _glfwSlot(jid);
     if (!_glfw.initialized)
     {
@@ -866,6 +1001,11 @@ GLFWAPI const float *glfwGetJoystickAxes(int jid, int *count)
     }
     if (!js || !js->instanceID)
         return NULL;
+    if (!count)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Axis count pointer is NULL");
+        return NULL;
+    }
 
     SDL_Joystick *joy = slotJoystick(js);
     if (!joy)
@@ -899,7 +1039,8 @@ GLFWAPI const float *glfwGetJoystickAxes(int jid, int *count)
 
 GLFWAPI const unsigned char *glfwGetJoystickButtons(int jid, int *count)
 {
-    *count = 0;
+    if (count)
+        *count = 0;
     _GLFWjoystick *js = _glfwSlot(jid);
     if (!_glfw.initialized)
     {
@@ -908,6 +1049,11 @@ GLFWAPI const unsigned char *glfwGetJoystickButtons(int jid, int *count)
     }
     if (!js || !js->instanceID)
         return NULL;
+    if (!count)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Button count pointer is NULL");
+        return NULL;
+    }
 
     SDL_Joystick *joy = slotJoystick(js);
     if (!joy)
@@ -948,7 +1094,8 @@ GLFWAPI const unsigned char *glfwGetJoystickButtons(int jid, int *count)
 
 GLFWAPI const unsigned char *glfwGetJoystickHats(int jid, int *count)
 {
-    *count = 0;
+    if (count)
+        *count = 0;
     _GLFWjoystick *js = _glfwSlot(jid);
     if (!_glfw.initialized)
     {
@@ -957,6 +1104,11 @@ GLFWAPI const unsigned char *glfwGetJoystickHats(int jid, int *count)
     }
     if (!js || !js->instanceID)
         return NULL;
+    if (!count)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Hat count pointer is NULL");
+        return NULL;
+    }
 
     SDL_Joystick *joy = slotJoystick(js);
     if (!joy)
@@ -1093,9 +1245,15 @@ GLFWAPI int glfwUpdateGamepadMappings(const char *string)
             memcpy(buf, line, len);
             buf[len] = '\0';
 
-            const char *trimmed = buf;
+            char *trimmed = buf;
             while (*trimmed == ' ' || *trimmed == '\t')
                 trimmed++;
+            size_t trimmedLen = strlen(trimmed);
+            while (trimmedLen > 0 &&
+                   (trimmed[trimmedLen - 1] == '\r' ||
+                    trimmed[trimmedLen - 1] == ' ' ||
+                    trimmed[trimmedLen - 1] == '\t'))
+                trimmed[--trimmedLen] = '\0';
             if (*trimmed && *trimmed != '#')
             {
                 if (!SDL_AddGamepadMapping(trimmed))
@@ -1103,9 +1261,16 @@ GLFWAPI int glfwUpdateGamepadMappings(const char *string)
             }
             free(buf);
         }
+        else
+        {
+            allOk = false;
+        }
 
         line = end ? end + 1 : NULL;
     }
+
+    if (allOk)
+        _glfwRefreshJoysticks();
 
     return allOk ? GLFW_TRUE : GLFW_FALSE;
 }
@@ -1165,14 +1330,19 @@ static SDL_GamepadAxis glfwToSdlGamepadAxis(int a)
 
 GLFWAPI int glfwGetGamepadState(int jid, GLFWgamepadstate *state)
 {
-    memset(state, 0, sizeof(*state));
-
-    _GLFWjoystick *js = _glfwSlot(jid);
     if (!_glfw.initialized)
     {
         _glfwInputError(GLFW_NOT_INITIALIZED, "GLFW is not initialized");
         return GLFW_FALSE;
     }
+    if (!state)
+    {
+        _glfwInputError(GLFW_INVALID_VALUE, "Gamepad state pointer is NULL");
+        return GLFW_FALSE;
+    }
+    memset(state, 0, sizeof(*state));
+
+    _GLFWjoystick *js = _glfwSlot(jid);
     if (!js || !js->instanceID || !js->isGamepad)
         return GLFW_FALSE;
 

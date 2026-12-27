@@ -136,6 +136,10 @@ typedef struct _GLFWwindow
     GLFWpreeditcandidatefun   preeditCandidateCb;
     int preeditX, preeditY, preeditW, preeditH;
     bool imeEnabled;                  /* GLFW_IME input mode */
+    unsigned int **preeditCandidates;
+    int *preeditCandidateLengths;
+    int preeditCandidateCount;
+    int preeditCandidateSelected;
     bool unlimitedMouseButtons;       /* GLFW_UNLIMITED_MOUSE_BUTTONS mode */
 } _GLFWwindow;
 
@@ -231,6 +235,7 @@ extern _GLFWglobal _glfw;
 /* error.c */
 void _glfwInputError(int error, const char *format, ...) _GLFW_PRINTF_FORMAT(2, 3);
 char *_glfwStrdup(const char *string);
+void _glfwClearPreeditCandidates(_GLFWwindow *window);
 
 /* keys.c -- bidirectional key mapping */
 void _glfwInitKeyTables(void);
@@ -257,10 +262,11 @@ void _glfwUpdateMonitorModes(_GLFWmonitor *monitor);
 void _glfwRefreshJoysticks(void);
 SDL_JoystickID _glfwJoystickSlotToSDL(int jid);   /* 0 if not present      */
 _GLFWjoystick *_glfwSlot(int jid);
+void _glfwCloseJoystickSlot(_GLFWjoystick *js);
 void _glfwApplyCursor(_GLFWwindow *window);
-void _glfwReconcileCursor(_GLFWwindow *window);   /* per-frame pump sync   */
+void _glfwSyncCursorVisibility(void);             /* per-frame pump sync   */
 /* events.c */
-void _glfwPumpEvents(void);
+int _glfwPumpEvents(void);
 bool _glfwAcceptsEvents(void); /* platform uses poll/wait */
 
 /* log.c -- SDL_Log redirection + boot diagnostics */
